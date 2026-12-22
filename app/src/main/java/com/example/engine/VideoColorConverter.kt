@@ -149,6 +149,63 @@ object VideoColorConverter {
         return required
     }
 
+    fun writeArgbToYuvImage(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        image: Image
+    ): Int {
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixStride = vPlane.pixelStride
+
+        val safeW = min(width, image.width)
+        val safeH = min(height, image.height)
+
+        for (j in 0 until safeH) {
+            val row = j * width
+            val evenRow = (j and 1) == 0
+            val yRowOffset = j * yRowStride
+            val uvRowOffset = (j shr 1) * uRowStride
+            val vvRowOffset = (j shr 1) * vRowStride
+
+            for (i in 0 until safeW) {
+                val pixel = argb[row + i]
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+
+                val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(16, 235)
+                val yIdx = yRowOffset + i * yPixStride
+                if (yIdx in 0 until yBuf.capacity()) {
+                    yBuf.put(yIdx, y.toByte())
+                }
+
+                if (evenRow && (i and 1) == 0) {
+                    val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                    val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                    val halfX = i shr 1
+                    val uIdx = uvRowOffset + halfX * uPixStride
+                    val vIdx = vvRowOffset + halfX * vPixStride
+                    if (uIdx in 0 until uBuf.capacity()) uBuf.put(uIdx, u.toByte())
+                    if (vIdx in 0 until vBuf.capacity()) vBuf.put(vIdx, v.toByte())
+                }
+            }
+        }
+        return width * height * 3 / 2
+    }
+
     fun argbToBitmap(argb: IntArray, width: Int, height: Int): Bitmap {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.setPixels(argb, 0, width, 0, 0, width, height)

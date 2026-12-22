@@ -67,6 +67,9 @@ object VideoRenderPipeline {
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
+        var muxerStopped = false
+        var videoSamplesWritten = 0
+        var audioSamplesWritten = 0
         var success = false
 
         try {
@@ -114,7 +117,22 @@ object VideoRenderPipeline {
                 clip.rotationDegrees
             }
 
-            // Configure decoder requesting flexible YUV420 output for Image access
+            // Probe audio track to guarantee at least one real audio sample before adding it to MediaMuxer
+            var hasReadableAudioSample = false
+            if (settings.keepAudio && settings.speedPreset == SpeedPreset.REAL_TIME && audioTrackIndex >= 0 && audioInputFormat != null) {
+                val probeExt = MediaExtractor()
+                hasReadableAudioSample = runCatching {
+                    probeExt.setDataSource(context, Uri.parse(clip.uriString), null)
+                    probeExt.selectTrack(audioTrackIndex)
+                    val maxProbe = runCatching { audioInputFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }
+                        .getOrNull()?.coerceAtLeast(16 * 1024) ?: (128 * 1024)
+                    val probeBuf = ByteBuffer.allocateDirect(maxProbe)
+                    probeExt.readSampleData(probeBuf, 0) > 0
+                }.getOrDefault(false).also {
+                    runCatching { probeExt.release() }
+                }
+            }
+
             videoInputFormat.setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
@@ -123,7 +141,6 @@ object VideoRenderPipeline {
             decoder.configure(videoInputFormat, null, null, 0)
             decoder.start()
 
-            // Choose requested encoder with clean H.264 fallback if device lacks HEVC encoder
             var activeCodec = settings.codec
             val encoderInstance = runCatching {
                 MediaCodec.createEncoderByType(activeCodec.mimeType)
@@ -146,23 +163,22 @@ object VideoRenderPipeline {
             encoderInstance.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoderInstance.start()
 
-            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val activeMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = activeMuxer
 
-            val copyAudio = settings.keepAudio &&
-                settings.speedPreset == SpeedPreset.REAL_TIME &&
-                audioTrackIndex >= 0 &&
-                audioInputFormat != null
-
+            val copyAudio = hasReadableAudioSample && audioInputFormat != null
+            var pendingVideoFormat: MediaFormat? = null
             var muxVideoTrack = -1
             var muxAudioTrack = -1
 
-            fun startMuxerIfReady(encodedVideoFormat: MediaFormat) {
+            fun startMuxerWithFirstSample() {
                 if (muxerStarted) return
-                muxVideoTrack = muxer!!.addTrack(encodedVideoFormat)
+                val videoFmt = pendingVideoFormat ?: encoderInstance.outputFormat
+                muxVideoTrack = activeMuxer.addTrack(videoFmt)
                 if (copyAudio && audioInputFormat != null) {
-                    muxAudioTrack = runCatching { muxer!!.addTrack(audioInputFormat) }.getOrDefault(-1)
+                    muxAudioTrack = runCatching { activeMuxer.addTrack(audioInputFormat) }.getOrDefault(-1)
                 }
-                muxer!!.start()
+                activeMuxer.start()
                 muxerStarted = true
             }
 
@@ -181,33 +197,31 @@ object VideoRenderPipeline {
             var savedThumb = false
             val synthBuffer = IntArray(reqW * reqH)
 
-            fun drainEncoder(endOfStream: Boolean) {
-                if (endOfStream) {
-                    val idx = encoder!!.dequeueInputBuffer(15_000L)
-                    if (idx >= 0) {
-                        encoder!!.queueInputBuffer(idx, 0, 0, nextOutPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    }
-                }
+            fun drainEncoderOutputs(waitForEos: Boolean) {
+                var idleRetries = 0
+                val maxIdleRetries = if (waitForEos) 250 else 0
                 while (true) {
-                    val status = encoder!!.dequeueOutputBuffer(encInfo, if (endOfStream) 10_000L else 0L)
+                    val status = encoderInstance.dequeueOutputBuffer(encInfo, if (waitForEos) 10_000L else 0L)
                     when {
                         status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (!endOfStream) break
+                            if (!waitForEos || ++idleRetries >= maxIdleRetries) break
                         }
                         status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            startMuxerIfReady(encoder!!.outputFormat)
+                            pendingVideoFormat = encoderInstance.outputFormat
+                            idleRetries = 0
                         }
                         status >= 0 -> {
-                            val encoded = encoder!!.getOutputBuffer(status)
-                            if (encoded != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                if (!muxerStarted) {
-                                    startMuxerIfReady(encoder!!.outputFormat)
-                                }
+                            idleRetries = 0
+                            val encoded = encoderInstance.getOutputBuffer(status)
+                            val isConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (encoded != null && encInfo.size > 0 && !isConfig) {
+                                startMuxerWithFirstSample()
                                 encoded.position(encInfo.offset)
                                 encoded.limit(encInfo.offset + encInfo.size)
-                                muxer!!.writeSampleData(muxVideoTrack, encoded, encInfo)
+                                activeMuxer.writeSampleData(muxVideoTrack, encoded, encInfo)
+                                videoSamplesWritten++
                             }
-                            encoder!!.releaseOutputBuffer(status, false)
+                            encoderInstance.releaseOutputBuffer(status, false)
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 break
                             }
@@ -217,20 +231,32 @@ object VideoRenderPipeline {
             }
 
             fun queueFrameToEncoder(argb: IntArray, ptsUs: Long) {
-                var retries = 0
-                while (retries < 100) {
-                    val inIdx = encoder!!.dequeueInputBuffer(10_000L)
+                var queued = false
+                for (attempt in 0 until 120) {
+                    val inIdx = encoderInstance.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
-                        val inBuf = encoder!!.getInputBuffer(inIdx) ?: break
-                        val written = VideoColorConverter.argbToYuv420Buffer(argb, reqW, reqH, colorFormat, inBuf)
-                        encoder!!.queueInputBuffer(inIdx, 0, written, ptsUs, 0)
+                        val image = runCatching { encoderInstance.getInputImage(inIdx) }.getOrNull()
+                        val written = if (image != null) {
+                            try {
+                                VideoColorConverter.writeArgbToYuvImage(argb, reqW, reqH, image)
+                            } finally {
+                                image.close()
+                            }
+                        } else {
+                            val inBuf = encoderInstance.getInputBuffer(inIdx) ?: break
+                            VideoColorConverter.argbToYuv420Buffer(argb, reqW, reqH, colorFormat, inBuf)
+                        }
+                        encoderInstance.queueInputBuffer(inIdx, 0, written, ptsUs, 0)
+                        queued = true
                         break
                     } else {
-                        drainEncoder(false)
-                        retries++
+                        drainEncoderOutputs(waitForEos = false)
                     }
                 }
-                drainEncoder(false)
+                if (!queued) {
+                    error("Encoder input queue timed out while rendering frame $outFrameIndex")
+                }
+                drainEncoderOutputs(waitForEos = false)
 
                 if (!savedThumb && outFrameIndex >= 0) {
                     savedThumb = runCatching {
@@ -271,6 +297,27 @@ object VideoRenderPipeline {
                         )
                     )
                 }
+            }
+
+            fun queueEosAndDrain() {
+                var eosQueued = false
+                for (attempt in 0 until 120) {
+                    val idx = encoderInstance.dequeueInputBuffer(10_000L)
+                    if (idx >= 0) {
+                        encoderInstance.queueInputBuffer(
+                            idx,
+                            0,
+                            0,
+                            nextOutPtsUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        eosQueued = true
+                        break
+                    } else {
+                        drainEncoderOutputs(waitForEos = false)
+                    }
+                }
+                drainEncoderOutputs(waitForEos = eosQueued)
             }
 
             while (!decodeDone) {
@@ -377,7 +424,6 @@ object VideoRenderPipeline {
                 }
             }
 
-            // Ensure trailing real frame is preserved when video has at least one decoded frame
             if (outFrameIndex == 0 && prevFrame != null) {
                 queueFrameToEncoder(prevFrame!!, 0L)
             }
@@ -395,11 +441,9 @@ object VideoRenderPipeline {
                 )
             )
 
-            drainEncoder(endOfStream = true)
+            queueEosAndDrain()
 
-            // Copy original audio track when speed is 1.0x
-            val activeMuxer = muxer
-            if (muxerStarted && muxAudioTrack >= 0 && activeMuxer != null) {
+            if (muxerStarted && muxAudioTrack >= 0) {
                 val aExt = MediaExtractor().apply {
                     setDataSource(context, Uri.parse(clip.uriString), null)
                     selectTrack(audioTrackIndex)
@@ -420,9 +464,16 @@ object VideoRenderPipeline {
                     audioInfo.presentationTimeUs = aExt.sampleTime.coerceAtLeast(0L)
                     audioInfo.flags = aExt.sampleFlags
                     activeMuxer.writeSampleData(muxAudioTrack, audioBuf, audioInfo)
+                    audioSamplesWritten++
                     aExt.advance()
                 }
             }
+
+            check(muxerStarted && videoSamplesWritten > 0) {
+                "Encoder produced zero output video frames"
+            }
+            activeMuxer.stop()
+            muxerStopped = true
 
             val elapsed = SystemClock.elapsedRealtime() - startTime
             val finalDurationMs = ((outFrameIndex * outStepUs) / 1000L).coerceAtLeast(100L)
@@ -453,9 +504,6 @@ object VideoRenderPipeline {
             runCatching { encoder?.release() }
             runCatching { videoExtractor?.release() }
             runCatching { audioExtractor?.release() }
-            if (muxerStarted) {
-                runCatching { muxer?.stop() }
-            }
             runCatching { muxer?.release() }
             if (!success) {
                 runCatching { outFile.delete() }
