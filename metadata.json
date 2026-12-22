@@ -1,0 +1,6 @@
+{
+  "name": "FlowCut",
+  "description": "Smooth 60 and 120 fps video frame interpolation studio with optical flow, slow-mo presets, split-frame preview, and MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
